@@ -52,7 +52,7 @@ The executable isn't code-signed yet, so Windows SmartScreen may warn the first 
 
 Requirements: Windows 10 (1903 or later) or Windows 11. .NET Framework 4.8 ships with both, so there's nothing else to install.
 
-To launch it automatically, tick **Start with Windows** in the tray menu (current user only, `HKCU\…\Run`). Nothing is set up behind your back.
+To launch it automatically, tick **Start with Windows** in the tray menu. It creates a per-user logon task in Task Scheduler (no admin rights needed); unticking removes it. Nothing is set up behind your back.
 
 ## Settings
 
@@ -90,7 +90,7 @@ Settings live in `HKCU\Software\PadSwitch`. The interface follows your Windows l
 - **Display**: per-monitor DPI aware. The switcher opens on the monitor of the active window, scales to that monitor (100 %, 125 %, 150 %…) and shrinks to fit when many windows are open.
 - **Animation**: frames are paced on the display refresh (`DwmFlush`) from a separate thread, so controller input is never delayed by drawing.
 
-No network access, no telemetry. Nothing is written besides the settings key and the optional startup entry.
+No network access, no telemetry. Nothing is written besides the settings key and the optional startup task.
 
 ## Build from source
 

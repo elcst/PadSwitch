@@ -20,8 +20,8 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyCompany("elcst")]
 [assembly: System.Reflection.AssemblyProduct("PadSwitch")]
 [assembly: System.Reflection.AssemblyCopyright("MIT License - github.com/elcst/PadSwitch")]
-[assembly: System.Reflection.AssemblyVersion("1.0.2.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.2.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.3.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.3.0")]
 
 static class Program
 {
@@ -55,6 +55,7 @@ static class Program
             if (!created) return;
             Application.EnableVisualStyles();
             Settings.Load();
+            Settings.MigrateStartup();
             var sw = new Switcher();
             var tray = new Tray(sw);
             Application.Run(new ApplicationContext());
@@ -93,34 +94,47 @@ static class Settings
             k.SetValue("HoldMs", HoldMs, RegistryValueKind.DWord);
         }
     }
-    // Windows ne lance une entrée Run que si elle est aussi « autorisée » dans StartupApproved (ce que règle le Gestionnaire
-    // des tâches) : 02 = activée, 03 = désactivée par l'utilisateur. Sans cette valeur, l'entrée est ignorée sur Windows 11.
-    const string ApprovedKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    // Démarrage avec Windows : une tâche planifiée « à l'ouverture de session » (utilisateur courant, sans droits admin).
+    // Les entrées Run étaient ignorées par Windows 11 sur certains PC, même marquées autorisées ; on les migre ici.
+    const string ApprovedKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run", TaskName = "PadSwitch";
+    static dynamic TaskFolder()
+    {
+        dynamic svc = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service"));
+        svc.Connect();
+        return svc.GetFolder("\\");
+    }
     public static bool Startup
     {
-        get
-        {
-            using (var k = Registry.CurrentUser.OpenSubKey(RunKey))
-                if (k == null || k.GetValue("PadSwitch") == null) return false;
-            using (var a = Registry.CurrentUser.OpenSubKey(ApprovedKey))
-            {
-                var v = a == null ? null : a.GetValue("PadSwitch") as byte[];
-                return v != null && v.Length > 0 && v[0] == 2;
-            }
-        }
+        get { try { TaskFolder().GetTask(TaskName); return true; } catch (Exception) { return false; } }
     }
     public static void SetStartup(bool on)
     {
-        using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
-        {
-            if (on) k.SetValue("PadSwitch", "\"" + Application.ExecutablePath + "\"");
-            else k.DeleteValue("PadSwitch", false);
-        }
-        using (var a = Registry.CurrentUser.CreateSubKey(ApprovedKey))
-        {
-            if (on) a.SetValue("PadSwitch", new byte[] { 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, RegistryValueKind.Binary);
-            else a.DeleteValue("PadSwitch", false);
-        }
+        using (var k = Registry.CurrentUser.CreateSubKey(RunKey)) k.DeleteValue("PadSwitch", false);       // ancienne méthode
+        using (var a = Registry.CurrentUser.CreateSubKey(ApprovedKey)) a.DeleteValue("PadSwitch", false);
+        dynamic folder = TaskFolder();
+        if (!on) { try { folder.DeleteTask(TaskName, 0); } catch (Exception) { } return; }
+        string user = Environment.UserDomainName + "\\" + Environment.UserName;
+        dynamic svc = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service")); svc.Connect();
+        dynamic def = svc.NewTask(0);
+        def.RegistrationInfo.Description = "PadSwitch: switch windows with your controller";
+        def.Settings.DisallowStartIfOnBatteries = false;
+        def.Settings.StopIfGoingOnBatteries = false;
+        def.Settings.ExecutionTimeLimit = "PT0S";   // pas de limite : l'appli tourne tant que la session est ouverte
+        def.Settings.MultipleInstances = 2;         // déjà lancée : on ne relance pas
+        dynamic trig = def.Triggers.Create(9);      // TASK_TRIGGER_LOGON
+        trig.UserId = user;
+        def.Principal.UserId = user;
+        def.Principal.LogonType = 3;                // jeton interactif, droits normaux
+        dynamic act = def.Actions.Create(0);        // TASK_ACTION_EXEC
+        act.Path = Application.ExecutablePath;
+        folder.RegisterTaskDefinition(TaskName, def, 6, null, null, 3, null);
+    }
+    // Installations 1.0.1 / 1.0.2 : l'entrée Run existe encore, on la remplace par la tâche.
+    public static void MigrateStartup()
+    {
+        using (var k = Registry.CurrentUser.OpenSubKey(RunKey))
+            if (k == null || k.GetValue("PadSwitch") == null) return;
+        try { SetStartup(true); } catch (Exception) { }
     }
 }
 
@@ -871,7 +885,7 @@ class Tray
         var preview = new ToolStripMenuItem(L.T("Afficher le sélecteur", "Show the switcher"));
         var quit = new ToolStripMenuItem(L.T("Quitter", "Quit"));
         tap.Click += (s, e) => { Settings.TapLast = tap.Checked; Settings.Save(); };
-        start.Click += (s, e) => Settings.SetStartup(start.Checked);
+        start.Click += (s, e) => { try { Settings.SetStartup(start.Checked); } catch (Exception) { start.Checked = Settings.Startup; } };
         preview.Click += (s, e) => sw.Open();
         quit.Click += (s, e) => { icon.Visible = false; Application.Exit(); };
         menu.Items.AddRange(new ToolStripItem[] { status, new ToolStripSeparator(), tap, holdMenu, start, new ToolStripSeparator(), preview, quit });

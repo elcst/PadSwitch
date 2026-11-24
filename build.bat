@@ -6,6 +6,6 @@ set DEF=
 if /i "%1"=="dev" set DEF=/define:DEV
 %WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /optimize+ /out:PadSwitch.exe %DEF% ^
   /win32icon:assets\padswitch.ico ^
-  /r:System.Windows.Forms.dll /r:System.Drawing.dll ^
+  /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:Microsoft.CSharp.dll /r:System.Core.dll ^
   /resource:fonts\Geist-Regular.ttf,Geist-Regular.ttf /resource:fonts\Geist-Medium.ttf,Geist-Medium.ttf ^
   PadSwitch.cs
