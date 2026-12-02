@@ -61,6 +61,7 @@ Right-click the tray icon:
 - **Controller detected / No controller detected**: quick status check.
 - **Short press: previous window**: turn off if you only want the switcher.
 - **Hold to open the switcher**: 200, 300 or 450 ms.
+- **Hidden windows**: tick a program so its windows are never offered, for example an overlay that still shows up.
 - **Start with Windows**
 - **Show the switcher**: opens it without a controller (works with the mouse too).
 - **Quit**
@@ -79,12 +80,12 @@ Settings live in `HKCU\Software\PadSwitch`. The interface follows your Windows l
 
 **Exclusive fullscreen.** The switcher draws above borderless and windowed games. Some games in true exclusive fullscreen can hide it. A tap still switches windows.
 
-**Overlays are skipped.** Always-on-top windows without a title bar (stat trackers, recording overlays, the Discord overlay…) are never offered as a target.
+**Overlays are skipped.** Always-on-top windows without a title bar (stat trackers, recording overlays, the Discord overlay…) are never offered as a target. If one still shows up, tick it in **Hidden windows** in the tray menu.
 
 ## How it works
 
 - **Input**: Sony controllers are read with Windows Raw Input in background mode (`RIDEV_INPUTSINK`), straight from their HID reports. Xbox controllers are polled through XInput (`XInputGetStateEx`, the only call that exposes the Guide button).
-- **Window list**: the same rules as Alt+Tab, in most-recently-used order. Cloaked, tool, owned and click-through windows are left out.
+- **Window list**: the same rules as Alt+Tab, front to back, so recently used windows come first. Cloaked, tool, owned and click-through windows are left out.
 - **Previews**: live DWM thumbnails composited by Windows, so there's no screen capture and no CPU cost while the switcher is closed.
 - **Switching**: `SetForegroundWindow` with a brief input attach to the current foreground thread, falling back to `SwitchToThisWindow`, the call Alt+Tab itself relies on. No keystrokes are ever simulated.
 - **Display**: per-monitor DPI aware. The switcher opens on the monitor of the active window, scales to that monitor (100 %, 125 %, 150 %…) and shrinks to fit when many windows are open.
@@ -100,7 +101,7 @@ No SDK needed. Windows already ships with the C# compiler for .NET Framework 4.8
 build.bat
 ```
 
-This produces `PadSwitch.exe` next to the sources. Everything is in [`PadSwitch.cs`](PadSwitch.cs) (about 850 lines).
+This produces `PadSwitch.exe` next to the sources. Everything is in [`PadSwitch.cs`](PadSwitch.cs) (about 1,000 lines).
 
 `build.bat dev` adds a few development flags. They're left out of the released exe so it never contains screen-capture code:
 

@@ -76,6 +76,8 @@ static class Settings
     const string Key = @"Software\PadSwitch", RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     public static bool TapLast = true;   // appui court = fenêtre précédente
     public static int HoldMs = 300;      // maintien avant d'ouvrir le sélecteur
+    // Programmes jamais proposés (overlays que le filtre automatique laisse passer) : noms d'exe en minuscules, sans « .exe ».
+    public static readonly HashSet<string> Hidden = new HashSet<string>();
 
     public static void Load()
     {
@@ -86,6 +88,8 @@ static class Settings
             object tap = k.GetValue("TapLast"), hold = k.GetValue("HoldMs");
             if (tap is int) TapLast = (int)tap != 0;
             if (hold is int) HoldMs = Math.Max(100, Math.Min(2000, (int)hold));
+            var hidden = k.GetValue("Hidden") as string[];
+            if (hidden != null) foreach (var p in hidden) if (p.Trim().Length > 0) Hidden.Add(p.Trim().ToLowerInvariant());
         }
     }
     public static void Save()
@@ -94,6 +98,8 @@ static class Settings
         {
             k.SetValue("TapLast", TapLast ? 1 : 0, RegistryValueKind.DWord);
             k.SetValue("HoldMs", HoldMs, RegistryValueKind.DWord);
+            var hidden = new string[Hidden.Count]; Hidden.CopyTo(hidden); Array.Sort(hidden);
+            k.SetValue("Hidden", hidden, RegistryValueKind.MultiString);
         }
     }
     // Démarrage avec Windows : une tâche planifiée « à l'ouverture de session » (utilisateur courant, sans droits admin).
@@ -232,7 +238,7 @@ static class Pad
 // ---------------------------------------------------------------- Fenêtres
 class Win
 {
-    public IntPtr H; public string Title; public Bitmap Icon; public bool Minimized;
+    public IntPtr H; public string Title, Proc; public Bitmap Icon; public bool Minimized;   // Proc : nom de l'exe, minuscules, sans « .exe »
 #pragma warning disable 649
     public IntPtr Thumb; public Rectangle ThumbRect; public Bitmap Shot;   // Shot : uniquement pour --snapshot (version dev)
 #pragma warning restore 649
@@ -242,9 +248,11 @@ static class WinList
 {
     // Même règles qu'Alt+Tab : visible, sans propriétaire, pas « outil », pas masquée par DWM (applis UWP en veille, autres bureaux).
     // icons = false pour l'appui court : seules les fenêtres comptent, et WM_GETICON peut attendre une appli lente.
-    public static List<Win> List(IntPtr self, bool icons = true)
+    // hidden = true : garde aussi les programmes masqués (menu « Fenêtres masquées »).
+    public static List<Win> List(IntPtr self, bool icons = true, bool hidden = false)
     {
         var list = new List<Win>();
+        var procs = new Dictionary<uint, string>();
         N.EnumWindows((h, l) =>
         {
             if (h == self || !N.IsWindowVisible(h) || N.GetWindow(h, 4 /*GW_OWNER*/) != IntPtr.Zero) return true;
@@ -260,10 +268,27 @@ static class WinList
             if (N.GetWindowText(h, sb, 256) == 0) return true;
             var cls = new StringBuilder(64); N.GetClassName(h, cls, 64);
             if (cls.ToString() == "Progman") return true;
-            list.Add(new Win { H = h, Title = sb.ToString(), Icon = icons ? IconOf(h) : null, Minimized = N.IsIconic(h) });
+            uint pid; N.GetWindowThreadProcessId(h, out pid);
+            string proc;
+            if (!procs.TryGetValue(pid, out proc)) procs[pid] = proc = ProcessName(pid);
+            if (!hidden && Settings.Hidden.Contains(proc)) return true;
+            list.Add(new Win { H = h, Title = sb.ToString(), Proc = proc, Icon = icons ? IconOf(h) : null, Minimized = N.IsIconic(h) });
             return list.Count < 18;
         }, IntPtr.Zero);
         return list;
+    }
+
+    // Nom de l'exe sans énumérer tous les processus (Process.ProcessName le fait) ; marche aussi pour les processus admin.
+    static string ProcessName(uint pid)
+    {
+        IntPtr p = N.OpenProcess(0x1000 /*QUERY_LIMITED_INFORMATION*/, false, pid);
+        if (p == IntPtr.Zero) return "";
+        try
+        {
+            var sb = new StringBuilder(1024); int n = sb.Capacity;
+            return N.QueryFullProcessImageName(p, 0, sb, ref n) ? Path.GetFileNameWithoutExtension(sb.ToString()).ToLowerInvariant() : "";
+        }
+        finally { N.CloseHandle(p); }
     }
 
     static Bitmap IconOf(IntPtr h)
@@ -904,6 +929,8 @@ class Tray
             it.Click += (s, e) => { Settings.HoldMs = v; Settings.Save(); };
             holdMenu.DropDownItems.Add(it);
         }
+        var hide = new ToolStripMenuItem(L.T("Fenêtres masquées", "Hidden windows"));
+        hide.DropDownItems.Add(new ToolStripMenuItem());   // rempli à l'ouverture du menu ; un élément pour afficher la flèche
         var start = new ToolStripMenuItem(L.T("Démarrer avec Windows", "Start with Windows")) { CheckOnClick = true };
         var preview = new ToolStripMenuItem(L.T("Afficher le sélecteur", "Show the switcher"));
         var quit = new ToolStripMenuItem(L.T("Quitter", "Quit"));
@@ -911,14 +938,39 @@ class Tray
         start.Click += (s, e) => { try { Settings.SetStartup(start.Checked); } catch (Exception) { start.Checked = Settings.Startup; } };
         preview.Click += (s, e) => sw.Open();
         quit.Click += (s, e) => { icon.Visible = false; Application.Exit(); };
-        menu.Items.AddRange(new ToolStripItem[] { status, new ToolStripSeparator(), tap, holdMenu, start, new ToolStripSeparator(), preview, quit });
+        menu.Items.AddRange(new ToolStripItem[] { status, new ToolStripSeparator(), tap, holdMenu, hide, start, new ToolStripSeparator(), preview, quit });
         menu.Opening += (s, e) =>
         {
             status.Text = (DateTime.Now - sw.LastReport).TotalSeconds < 2 ? L.T("Manette détectée", "Controller detected") : L.T("Aucune manette détectée", "No controller detected");
             tap.Checked = Settings.TapLast; start.Checked = Settings.Startup;
             foreach (ToolStripMenuItem it in holdMenu.DropDownItems) it.Checked = it.Text == Settings.HoldMs + " ms";
+            FillHidden(hide, sw.Handle);
         };
         icon.ContextMenuStrip = menu;
+    }
+
+    // Une case par programme ouvert (une fenêtre suffit pour le nommer), plus les programmes masqués qui ne tournent pas :
+    // cochée = jamais proposé, ni au sélecteur ni à l'appui court.
+    static void FillHidden(ToolStripMenuItem menu, IntPtr self)
+    {
+        menu.DropDownItems.Clear();
+        var seen = new HashSet<string>();
+        var names = new List<KeyValuePair<string, string>>();   // exe -> texte affiché
+        foreach (var w in WinList.List(self, false, true))
+        {
+            if (w.Proc.Length == 0 || !seen.Add(w.Proc)) continue;
+            string t = w.Title.Length > 45 ? w.Title.Substring(0, 44) + "…" : w.Title;
+            names.Add(new KeyValuePair<string, string>(w.Proc, t + "  (" + w.Proc + ".exe)"));
+        }
+        foreach (var p in Settings.Hidden) if (seen.Add(p)) names.Add(new KeyValuePair<string, string>(p, p + ".exe"));
+        foreach (var kv in names)
+        {
+            string proc = kv.Key;
+            var it = new ToolStripMenuItem(kv.Value.Replace("&", "&&")) { Checked = Settings.Hidden.Contains(proc) };
+            it.Click += (s, e) => { if (!Settings.Hidden.Remove(proc)) Settings.Hidden.Add(proc); Settings.Save(); };
+            menu.DropDownItems.Add(it);
+        }
+        if (names.Count == 0) menu.DropDownItems.Add(new ToolStripMenuItem(L.T("Aucune fenêtre", "No windows")) { Enabled = false });
     }
 
     // Deux fenêtres décalées, dessinées au trait : pas de fichier .ico à embarquer.
@@ -961,6 +1013,10 @@ static class N
     [DllImport("user32")] public static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32")] public static extern bool AttachThreadInput(uint a, uint b, bool attach);
     [DllImport("kernel32")] public static extern uint GetCurrentThreadId();
+    [DllImport("kernel32")] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32")] public static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32", CharSet = CharSet.Unicode, EntryPoint = "QueryFullProcessImageNameW")]
+    public static extern bool QueryFullProcessImageName(IntPtr p, int flags, StringBuilder name, ref int size);
     [DllImport("user32")] public static extern void SwitchToThisWindow(IntPtr h, bool altTab);
     [DllImport("user32")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
 #if DEV
