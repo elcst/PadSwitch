@@ -55,7 +55,7 @@ static class Program
             if (!created) return;
             Application.EnableVisualStyles();
             Settings.Load();
-            Settings.MigrateStartup();
+            Settings.RepairStartup();
             var sw = new Switcher();
             var tray = new Tray(sw);
             Application.Run(new ApplicationContext());
@@ -82,8 +82,10 @@ static class Settings
         using (var k = Registry.CurrentUser.OpenSubKey(Key))
         {
             if (k == null) { Save(); return; }   // premier lancement : rien d'autre, le démarrage avec Windows s'active dans le menu
-            TapLast = (int)k.GetValue("TapLast", 1) != 0;
-            HoldMs = (int)k.GetValue("HoldMs", 300);
+            // valeurs modifiées à la main : mauvais type ou hors bornes, on garde le défaut plutôt que de planter
+            object tap = k.GetValue("TapLast"), hold = k.GetValue("HoldMs");
+            if (tap is int) TapLast = (int)tap != 0;
+            if (hold is int) HoldMs = Math.Max(100, Math.Min(2000, (int)hold));
         }
     }
     public static void Save()
@@ -121,6 +123,7 @@ static class Settings
         def.Settings.StopIfGoingOnBatteries = false;
         def.Settings.ExecutionTimeLimit = "PT0S";   // pas de limite : l'appli tourne tant que la session est ouverte
         def.Settings.MultipleInstances = 2;         // déjà lancée : on ne relance pas
+        def.Settings.Priority = 4;                  // par défaut 7 (sous la normale) : la manette serait lue en retard pendant un jeu
         dynamic trig = def.Triggers.Create(9);      // TASK_TRIGGER_LOGON
         trig.UserId = user;
         def.Principal.UserId = user;
@@ -129,12 +132,25 @@ static class Settings
         act.Path = Application.ExecutablePath;
         folder.RegisterTaskDefinition(TaskName, def, 6, null, null, 3, null);
     }
-    // Installations 1.0.1 / 1.0.2 : l'entrée Run existe encore, on la remplace par la tâche.
-    public static void MigrateStartup()
+    // Au lancement : remplace l'entrée Run des versions 1.0.1 / 1.0.2 par la tâche, et réenregistre la tâche
+    // si elle vise un autre exe (déplacé, nouvelle version ailleurs) ou garde l'ancienne priorité basse.
+    public static void RepairStartup()
     {
-        using (var k = Registry.CurrentUser.OpenSubKey(RunKey))
-            if (k == null || k.GetValue("PadSwitch") == null) return;
-        try { SetStartup(true); } catch (Exception) { }
+        bool run;
+        using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) run = k != null && k.GetValue("PadSwitch") != null;
+        try
+        {
+            if (!run)
+            {
+                dynamic def;
+                try { def = TaskFolder().GetTask(TaskName).Definition; } catch (Exception) { return; }   // pas de tâche : rien à faire
+                string path = def.Actions.Item(1).Path;
+                int prio = def.Settings.Priority;
+                if (prio == 4 && string.Equals(path, Application.ExecutablePath, StringComparison.OrdinalIgnoreCase)) return;
+            }
+            SetStartup(true);
+        }
+        catch (Exception) { }
     }
 }
 
@@ -225,7 +241,8 @@ class Win
 static class WinList
 {
     // Même règles qu'Alt+Tab : visible, sans propriétaire, pas « outil », pas masquée par DWM (applis UWP en veille, autres bureaux).
-    public static List<Win> List(IntPtr self)
+    // icons = false pour l'appui court : seules les fenêtres comptent, et WM_GETICON peut attendre une appli lente.
+    public static List<Win> List(IntPtr self, bool icons = true)
     {
         var list = new List<Win>();
         N.EnumWindows((h, l) =>
@@ -243,7 +260,7 @@ static class WinList
             if (N.GetWindowText(h, sb, 256) == 0) return true;
             var cls = new StringBuilder(64); N.GetClassName(h, cls, 64);
             if (cls.ToString() == "Progman") return true;
-            list.Add(new Win { H = h, Title = sb.ToString(), Icon = IconOf(h), Minimized = N.IsIconic(h) });
+            list.Add(new Win { H = h, Title = sb.ToString(), Icon = icons ? IconOf(h) : null, Minimized = N.IsIconic(h) });
             return list.Count < 18;
         }, IntPtr.Zero);
         return list;
@@ -260,7 +277,8 @@ static class WinList
         try
         {
             uint pid; N.GetWindowThreadProcessId(h, out pid);
-            using (var p = Process.GetProcessById((int)pid)) return Icon.ExtractAssociatedIcon(p.MainModule.FileName).ToBitmap();
+            using (var p = Process.GetProcessById((int)pid))
+            using (var ic = Icon.ExtractAssociatedIcon(p.MainModule.FileName)) return ic.ToBitmap();
         }
         catch { return null; }
     }
@@ -332,7 +350,10 @@ class Switcher : Form
 
     PadState last; bool psDown, consumed;                 // consumed : PS déjà utilisé (sélecteur validé/annulé)
     int lastDir = -1; DateTime nextRepeat;
-    public DateTime LastReport = DateTime.MinValue;
+    // Dernier signe de vie d'une manette (menu « Manette détectée ») ; écrit aussi par le fil XInput.
+    long lastReport;
+    public DateTime LastReport { get { return new DateTime(Interlocked.Read(ref lastReport)); } }
+    void Seen() { Interlocked.Exchange(ref lastReport, DateTime.Now.Ticks); }
     readonly Dictionary<IntPtr, int> kinds = new Dictionary<IntPtr, int>();         // handle Raw Input -> type de manette
     readonly Dictionary<IntPtr, PadState> sources = new Dictionary<IntPtr, PadState>(); // dernier état de chaque manette
     bool xbox;                                             // dernière manette utilisée : Xbox (pied en A / B)
@@ -447,6 +468,7 @@ class Switcher : Form
                     probe[i] = DateTime.Now.AddSeconds(2);
                     continue;
                 }
+                Seen();   // XInput ne signale que les changements : une manette posée reste « détectée »
                 if (!on[i] || st.dwPacketNumber != packet[i])
                 {
                     var s = Pad.FromXInput(st.wButtons, st.sThumbLX, st.sThumbLY);
@@ -462,7 +484,7 @@ class Switcher : Form
     // Plusieurs manettes (ou la même vue deux fois via DS4Windows / Steam) : leurs états sont fusionnés.
     void Feed(IntPtr key, PadState s, bool isXbox)
     {
-        LastReport = DateTime.Now;
+        Seen();
         if (s.Ps || s.Cross || s.Circle || s.Dir >= 0) xbox = isXbox;
         sources[key] = s; Merge();
     }
@@ -506,7 +528,7 @@ class Switcher : Form
 
     void SwitchToPrevious()
     {
-        var l = WinList.List(Handle);
+        var l = WinList.List(Handle, false);
         int i = DefaultIndex(l);
         if (i < l.Count) WinList.Activate(l[i].H);
     }
@@ -519,6 +541,7 @@ class Switcher : Form
     public void Open()
     {
         if (Visible) FinishClose();
+        foreach (var w in wins) if (w.Icon != null) w.Icon.Dispose();   // icônes de l'ouverture précédente
         wins = WinList.List(Handle);
 #if DEV
         if (DevKeep != null) wins.RemoveAll(w => !DevKeep(w));
