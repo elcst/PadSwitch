@@ -9,19 +9,20 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyTitle("PadSwitch")]
-[assembly: System.Reflection.AssemblyDescription("Switch windows with a game controller's PS or Xbox button")]
-[assembly: System.Reflection.AssemblyCompany("elcst")]
-[assembly: System.Reflection.AssemblyProduct("PadSwitch")]
-[assembly: System.Reflection.AssemblyCopyright("MIT License - github.com/elcst/PadSwitch")]
-[assembly: System.Reflection.AssemblyVersion("1.0.4.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.4.0")]
+[assembly: AssemblyTitle("PadSwitch")]
+[assembly: AssemblyDescription("Switch windows with a game controller's PS or Xbox button")]
+[assembly: AssemblyCompany("elcst")]
+[assembly: AssemblyProduct("PadSwitch")]
+[assembly: AssemblyCopyright("MIT License - github.com/elcst/PadSwitch")]
+[assembly: AssemblyVersion("1.0.5.0")]
+[assembly: AssemblyFileVersion("1.0.5.0")]
 
 static class Program
 {
@@ -36,7 +37,7 @@ static class Program
         }
 #endif
         N.SetProcessDpiAwarenessContext((IntPtr)(-4));   // PerMonitorV2 : pixels réels, l'échelle est gérée par Switcher.Scale
-        if (args.Length == 1 && args[0] == "--selftest") { Environment.Exit(Pad.SelfTest() ? 0 : 1); }
+        if (args.Length == 1 && args[0] == "--selftest") { Environment.Exit(SelfTest() ? 0 : 1); }
 #if DEV
         if (args.Length >= 2 && args[0] == "--snapshot") { Switcher.Snapshot(args[1], args.Length > 2 ? float.Parse(args[2], System.Globalization.CultureInfo.InvariantCulture) : 0, args.Length > 3 ? args[3] : null); return; }
         if (args.Length == 1 && args[0] == "--listen")   // test passif : affiche ce que la manette envoie pendant 8 s, ne bascule rien
@@ -55,12 +56,20 @@ static class Program
             if (!created) return;
             Application.EnableVisualStyles();
             Settings.Load();
-            Settings.RepairStartup();
+            string startupError = Settings.RepairStartup();
             var sw = new Switcher();
             var tray = new Tray(sw);
+            if (startupError != null) tray.WarnStartup(startupError);
             Application.Run(new ApplicationContext());
             GC.KeepAlive(tray);
         }
+    }
+
+    static bool SelfTest()
+    {
+        bool ok = Pad.SelfTest() & Settings.SelfTest() & WinList.SelfTest() & Switcher.SelfTest();
+        Console.WriteLine(ok ? "selftest ok" : "selftest FAILED");
+        return ok;
     }
 }
 
@@ -105,58 +114,93 @@ static class Settings
     // Démarrage avec Windows : une tâche planifiée « à l'ouverture de session » (utilisateur courant, sans droits admin).
     // Les entrées Run étaient ignorées par Windows 11 sur certains PC, même marquées autorisées ; on les migre ici.
     const string ApprovedKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run", TaskName = "PadSwitch";
-    static dynamic TaskFolder()
+    // Appels COM par réflexion plutôt que « dynamic », qui charge le compilateur C# à l'exécution (~4,5 Mo gardés en mémoire).
+    static object Com(object o, string name, params object[] args) { return Invoke(o, name, BindingFlags.InvokeMethod | BindingFlags.GetProperty, args); }
+    static void Put(object o, string name, object value) { Invoke(o, name, BindingFlags.SetProperty, new[] { value }); }
+    static object Invoke(object o, string name, BindingFlags kind, object[] args)
     {
-        dynamic svc = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service"));
-        svc.Connect();
-        return svc.GetFolder("\\");
+        try { return o.GetType().InvokeMember(name, kind, null, o, args); }
+        catch (TargetInvocationException e) { throw e.InnerException ?? e; }
     }
+    static object TaskService()
+    {
+        object svc = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service"));
+        Com(svc, "Connect");
+        return svc;
+    }
+    static object TaskFolder() { return Com(TaskService(), "GetFolder", "\\"); }
+    static void Register(object def) { Com(TaskFolder(), "RegisterTaskDefinition", TaskName, def, 6, null, null, 3, null); }
     public static bool Startup
     {
-        get { try { TaskFolder().GetTask(TaskName); return true; } catch (Exception) { return false; } }
+        get { try { Com(TaskFolder(), "GetTask", TaskName); return true; } catch (Exception) { return false; } }
     }
-    public static void SetStartup(bool on)
+    public static void SetStartup(bool on) { SetStartup(on, Application.ExecutablePath); }
+    static void SetStartup(bool on, string exe)
     {
-        using (var k = Registry.CurrentUser.CreateSubKey(RunKey)) k.DeleteValue("PadSwitch", false);       // ancienne méthode
-        using (var a = Registry.CurrentUser.CreateSubKey(ApprovedKey)) a.DeleteValue("PadSwitch", false);
-        dynamic folder = TaskFolder();
-        if (!on) { try { folder.DeleteTask(TaskName, 0); } catch (Exception) { } return; }
+        if (!on)
+        {
+            DeleteRunEntry();
+            try { Com(TaskFolder(), "DeleteTask", TaskName, 0); } catch (FileNotFoundException) { }   // pas de tâche : rien à supprimer
+            return;
+        }
         string user = Environment.UserDomainName + "\\" + Environment.UserName;
-        dynamic svc = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service")); svc.Connect();
-        dynamic def = svc.NewTask(0);
-        def.RegistrationInfo.Description = "PadSwitch: switch windows with your controller";
-        def.Settings.DisallowStartIfOnBatteries = false;
-        def.Settings.StopIfGoingOnBatteries = false;
-        def.Settings.ExecutionTimeLimit = "PT0S";   // pas de limite : l'appli tourne tant que la session est ouverte
-        def.Settings.MultipleInstances = 2;         // déjà lancée : on ne relance pas
-        def.Settings.Priority = 4;                  // par défaut 7 (sous la normale) : la manette serait lue en retard pendant un jeu
-        dynamic trig = def.Triggers.Create(9);      // TASK_TRIGGER_LOGON
-        trig.UserId = user;
-        def.Principal.UserId = user;
-        def.Principal.LogonType = 3;                // jeton interactif, droits normaux
-        dynamic act = def.Actions.Create(0);        // TASK_ACTION_EXEC
-        act.Path = Application.ExecutablePath;
-        folder.RegisterTaskDefinition(TaskName, def, 6, null, null, 3, null);
+        object def = Com(TaskService(), "NewTask", 0);
+        Put(Com(def, "RegistrationInfo"), "Description", "PadSwitch: switch windows with your controller");
+        object set = Com(def, "Settings");
+        Put(set, "DisallowStartIfOnBatteries", false);
+        Put(set, "StopIfGoingOnBatteries", false);
+        Put(set, "ExecutionTimeLimit", "PT0S");   // pas de limite : l'appli tourne tant que la session est ouverte
+        Put(set, "MultipleInstances", 2);         // déjà lancée : on ne relance pas
+        Put(set, "Priority", 4);                  // par défaut 7 (sous la normale) : la manette serait lue en retard pendant un jeu
+        Put(Com(Com(def, "Triggers"), "Create", 9 /*TASK_TRIGGER_LOGON*/), "UserId", user);
+        object who = Com(def, "Principal");
+        Put(who, "UserId", user);
+        Put(who, "LogonType", 3);                 // jeton interactif, droits normaux
+        Put(Com(Com(def, "Actions"), "Create", 0 /*TASK_ACTION_EXEC*/), "Path", exe);
+        Register(def);
+        DeleteRunEntry();                         // seulement une fois la tâche créée : jamais sans aucun démarrage
     }
-    // Au lancement : remplace l'entrée Run des versions 1.0.1 / 1.0.2 par la tâche, et réenregistre la tâche
-    // si elle vise un autre exe (déplacé, nouvelle version ailleurs) ou garde l'ancienne priorité basse.
-    public static void RepairStartup()
+    static void DeleteRunEntry()   // ancienne méthode
     {
-        bool run;
-        using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) run = k != null && k.GetValue("PadSwitch") != null;
+        using (var k = Registry.CurrentUser.CreateSubKey(RunKey)) k.DeleteValue("PadSwitch", false);
+        using (var a = Registry.CurrentUser.CreateSubKey(ApprovedKey)) a.DeleteValue("PadSwitch", false);
+    }
+    // Au lancement : remplace l'entrée Run des versions 1.0.1 / 1.0.2 par la tâche et corrige l'ancienne priorité basse.
+    // Le chemin enregistré n'est changé que si son exe n'existe plus : essayer une copie ne détourne pas le démarrage.
+    // Renvoie le message d'erreur à montrer, ou null.
+    public static string RepairStartup()
+    {
         try
         {
-            if (!run)
+            string run;
+            using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) run = k == null ? null : k.GetValue("PadSwitch") as string;
+            object def;
+            try { def = Com(Com(TaskFolder(), "GetTask", TaskName), "Definition"); }
+            catch (FileNotFoundException)   // pas de tâche
             {
-                dynamic def;
-                try { def = TaskFolder().GetTask(TaskName).Definition; } catch (Exception) { return; }   // pas de tâche : rien à faire
-                string path = def.Actions.Item(1).Path;
-                int prio = def.Settings.Priority;
-                if (prio == 4 && string.Equals(path, Application.ExecutablePath, StringComparison.OrdinalIgnoreCase)) return;
+                if (run != null) SetStartup(true, StartupExe(run));
+                return null;
             }
-            SetStartup(true);
+            object act = Com(Com(def, "Actions"), "Item", 1), set = Com(def, "Settings");
+            string path = (Com(act, "Path") as string ?? "").Trim().Trim('"'), exe = StartupExe(path);
+            bool move = exe != path, slow = (int)Com(set, "Priority") != 4;
+            if (move) Put(act, "Path", exe);
+            if (slow) Put(set, "Priority", 4);
+            if (move || slow) Register(def);
+            if (run != null) DeleteRunEntry();
+            return null;
         }
-        catch (Exception) { }
+        catch (Exception e) { return e.Message; }
+    }
+    static string StartupExe(string old)
+    {
+        old = old.Trim().Trim('"');
+        return File.Exists(Environment.ExpandEnvironmentVariables(old)) ? old : Application.ExecutablePath;
+    }
+    public static bool SelfTest()
+    {
+        string sys = Environment.SystemDirectory + "\\cmd.exe";
+        return StartupExe("\"" + sys + "\"") == sys && StartupExe(sys + ".absent") == Application.ExecutablePath && StartupExe("") == Application.ExecutablePath;
     }
 }
 
@@ -164,7 +208,11 @@ static class Settings
 // État décodé, commun à toutes les manettes : bouton central (PS / Xbox), validation (Croix / A), annulation (Rond / B),
 // direction du stick gauche (-1 aucune, 0 haut, 1 droite, 2 bas, 3 gauche). La croix directionnelle est ignorée exprès :
 // dans Rocket League elle envoie des messages rapides.
-struct PadState { public bool Ps, Cross, Circle; public int Dir; }
+struct PadState
+{
+    public bool Ps, Cross, Circle; public int Dir;
+    public bool Same(PadState o) { return Ps == o.Ps && Cross == o.Cross && Circle == o.Circle && Dir == o.Dir; }
+}
 
 static class Pad
 {
@@ -180,19 +228,21 @@ static class Pad
     // DualSense — USB 0x01 (64 o) : LX=1, boutons=8 (carré 4, croix 5, rond 6), PS=10 bit 0 ; Bluetooth 0x31 : décalé d'un octet.
     // DualShock 4 — USB 0x01 : LX=1, boutons=5, PS=7 ; Bluetooth 0x11 : décalé de deux octets.
     // Les deux en Bluetooth « simple » (0x01 court, avant qu'un jeu active le mode complet) : comme la DS4 en USB.
-    public static bool Parse(byte[] b, int n, int kind, out PadState s)
+    // Windows peut compléter ce rapport court à 78 octets : seule la longueur exacte de 64 désigne la DualSense en USB.
+    // o : début du rapport dans b (lu sur place, sans copie) ; n : sa longueur.
+    public static bool Parse(byte[] b, int o, int n, int kind, out PadState s)
     {
         s = new PadState { Dir = -1 };
-        int stick, btn, ps;
-        if (kind == DualSense && n >= 64 && b[0] == 0x01) { stick = 1; btn = 8; ps = 10; }
-        else if (kind == DualSense && n >= 12 && b[0] == 0x31) { stick = 2; btn = 9; ps = 11; }
-        else if (kind == DualShock4 && n >= 10 && b[0] == 0x11) { stick = 3; btn = 7; ps = 9; }
-        else if (n >= 10 && b[0] == 0x01) { stick = 1; btn = 5; ps = 7; }
+        int stick, btn, ps, id = n > 0 ? b[o] : 0;
+        if (kind == DualSense && n == 64 && id == 0x01) { stick = 1; btn = 8; ps = 10; }
+        else if (kind == DualSense && n >= 12 && id == 0x31) { stick = 2; btn = 9; ps = 11; }
+        else if (kind == DualShock4 && n >= 10 && id == 0x11) { stick = 3; btn = 7; ps = 9; }
+        else if (n >= 10 && id == 0x01) { stick = 1; btn = 5; ps = 7; }
         else return false;
-        s.Ps = (b[ps] & 1) != 0;
-        s.Cross = (b[btn] & 0x20) != 0;
-        s.Circle = (b[btn] & 0x40) != 0;
-        int x = b[stick] - 128, y = b[stick + 1] - 128;
+        s.Ps = (b[o + ps] & 1) != 0;
+        s.Cross = (b[o + btn] & 0x20) != 0;
+        s.Circle = (b[o + btn] & 0x40) != 0;
+        int x = b[o + stick] - 128, y = b[o + stick + 1] - 128;
         const int dead = 80;   // il faut pousser franchement le stick
         if (Math.Max(Math.Abs(x), Math.Abs(y)) > dead) s.Dir = Math.Abs(x) > Math.Abs(y) ? (x > 0 ? 1 : 3) : (y > 0 ? 2 : 0);
         return true;
@@ -212,25 +262,31 @@ static class Pad
     {
         PadState s;
         var usb = new byte[64]; usb[0] = 1; usb[1] = usb[2] = 128; usb[8] = 0x08 | 0x20; usb[10] = 1;
-        bool ok = Parse(usb, 64, DualSense, out s) && s.Ps && s.Cross && !s.Circle && s.Dir == -1;
+        bool ok = Parse(usb, 0, 64, DualSense, out s) && s.Ps && s.Cross && !s.Circle && s.Dir == -1;
         usb[8] = 0x02 | 0x40; usb[10] = 0;   // croix directionnelle à droite : ignorée
-        ok &= Parse(usb, 64, DualSense, out s) && !s.Ps && s.Circle && s.Dir == -1;
+        ok &= Parse(usb, 0, 64, DualSense, out s) && !s.Ps && s.Circle && s.Dir == -1;
         usb[8] = 0x08; usb[1] = 10;
-        ok &= Parse(usb, 64, DualSense, out s) && s.Dir == 3;
+        ok &= Parse(usb, 0, 64, DualSense, out s) && s.Dir == 3;
         usb[1] = 128; usb[2] = 250;
-        ok &= Parse(usb, 64, DualSense, out s) && s.Dir == 2;
+        ok &= Parse(usb, 0, 64, DualSense, out s) && s.Dir == 2;
         var bt = new byte[78]; bt[0] = 0x31; bt[2] = 128; bt[3] = 250; bt[9] = 0x08; bt[11] = 1;
-        ok &= Parse(bt, 78, DualSense, out s) && s.Ps && s.Dir == 2;
+        ok &= Parse(bt, 0, 78, DualSense, out s) && s.Ps && s.Dir == 2;
         var bts = new byte[10]; bts[0] = 1; bts[1] = bts[2] = 128; bts[5] = 0x08 | 0x20; bts[7] = 1;
-        ok &= Parse(bts, 10, DualSense, out s) && s.Ps && s.Cross && s.Dir == -1;
+        ok &= Parse(bts, 0, 10, DualSense, out s) && s.Ps && s.Cross && s.Dir == -1;
+        var btp = new byte[80]; bts.CopyTo(btp, 2);   // le même, complété à 78 octets, et lu à un décalage
+        ok &= Parse(btp, 2, 78, DualSense, out s) && s.Ps && s.Cross && !s.Circle && s.Dir == -1;
+        btp[2 + 5] = 0x08 | 0x40; btp[2 + 7] = 0; btp[2 + 1] = 250;
+        ok &= Parse(btp, 2, 78, DualSense, out s) && !s.Ps && !s.Cross && s.Circle && s.Dir == 1;
         var ds4 = new byte[64]; ds4[0] = 1; ds4[1] = 250; ds4[2] = 128; ds4[5] = 0x08 | 0x40; ds4[7] = 1;
-        ok &= Parse(ds4, 64, DualShock4, out s) && s.Ps && s.Circle && !s.Cross && s.Dir == 1;
+        ok &= Parse(ds4, 0, 64, DualShock4, out s) && s.Ps && s.Circle && !s.Cross && s.Dir == 1;
+        ds4.CopyTo(btp = new byte[78], 0);   // DualShock 4 en Bluetooth simple, court ou complété
+        ok &= Parse(ds4, 0, 10, DualShock4, out s) && s.Ps && s.Circle && s.Dir == 1;
+        ok &= Parse(btp, 0, 78, DualShock4, out s) && s.Ps && s.Circle && s.Dir == 1;
         var ds4bt = new byte[78]; ds4bt[0] = 0x11; ds4bt[3] = 128; ds4bt[4] = 5; ds4bt[7] = 0x08 | 0x20; ds4bt[9] = 1;
-        ok &= Parse(ds4bt, 78, DualShock4, out s) && s.Ps && s.Cross && s.Dir == 0;
+        ok &= Parse(ds4bt, 0, 78, DualShock4, out s) && s.Ps && s.Cross && s.Dir == 0;
         s = FromXInput(0x0400 | 0x1000, 0, -30000);
         ok &= s.Ps && s.Cross && !s.Circle && s.Dir == 2;
         ok &= KindOf(0x054C, 0x0DF2) == DualSense && KindOf(0x054C, 0x09CC) == DualShock4 && KindOf(0x045E, 0x0B13) == 0;
-        Console.WriteLine(ok ? "selftest ok" : "selftest FAILED");
         return ok;
     }
 }
@@ -248,6 +304,7 @@ static class WinList
 {
     // Même règles qu'Alt+Tab : visible, sans propriétaire, pas « outil », pas masquée par DWM (applis UWP en veille, autres bureaux).
     // icons = false pour l'appui court : seules les fenêtres comptent, et WM_GETICON peut attendre une appli lente.
+    static IntPtr left;   // dernière fenêtre quittée avec PadSwitch
     // hidden = true : garde aussi les programmes masqués (menu « Fenêtres masquées »).
     public static List<Win> List(IntPtr self, bool icons = true, bool hidden = false)
     {
@@ -260,7 +317,8 @@ static class WinList
             if ((ex & 0x80 /*TOOLWINDOW*/) != 0 && (ex & 0x40000 /*APPWINDOW*/) == 0) return true;
             if ((ex & 0x08000000 /*NOACTIVATE*/) != 0) return true;
             // Overlays (stats de jeu, enregistrement…) : toujours au premier plan et sans barre de titre, même quand ils deviennent cliquables.
-            if ((ex & 0x8 /*TOPMOST*/) != 0 && (N.GetWindowLongPtr(h, -16).ToInt64() & 0xC00000 /*CAPTION*/) != 0xC00000) return true;
+            // Un jeu plein écran peut y ressembler : la fenêtre qu'on vient de quitter reste toujours proposée.
+            if (h != left && (ex & 0x8 /*TOPMOST*/) != 0 && (N.GetWindowLongPtr(h, -16).ToInt64() & 0xC00000 /*CAPTION*/) != 0xC00000) return true;
             if ((ex & 0x80020) == 0x80020) return true;   // LAYERED + TRANSPARENT : overlay traversé par la souris
             int cloaked; N.DwmGetWindowAttribute(h, 14, out cloaked, 4);
             if (cloaked != 0) return true;
@@ -271,6 +329,13 @@ static class WinList
             uint pid; N.GetWindowThreadProcessId(h, out pid);
             string proc;
             if (!procs.TryGetValue(pid, out proc)) procs[pid] = proc = ProcessName(pid);
+            if (proc == "applicationframehost")   // applis du Store : toutes dans ce cadre commun, le vrai programme possède la fenêtre intérieure
+            {
+                const string core = "Windows.UI.Core.CoreWindow";
+                IntPtr c = N.FindWindowEx(h, IntPtr.Zero, core, null);
+                if (c == IntPtr.Zero) c = N.FindWindowEx(IntPtr.Zero, IntPtr.Zero, core, sb.ToString());   // appli réduite : fenêtre détachée du cadre
+                if (c != IntPtr.Zero) { N.GetWindowThreadProcessId(c, out pid); proc = ProcessName(pid); }
+            }
             if (!hidden && Settings.Hidden.Contains(proc)) return true;
             list.Add(new Win { H = h, Title = sb.ToString(), Proc = proc, Icon = icons ? IconOf(h) : null, Minimized = N.IsIconic(h) });
             return list.Count < 18;
@@ -293,12 +358,11 @@ static class WinList
 
     static Bitmap IconOf(IntPtr h)
     {
-        IntPtr hi;
+        IntPtr hi; Bitmap b;
         foreach (int kind in new[] { 1 /*BIG*/, 2 /*SMALL2*/ })
-            if (N.SendMessageTimeout(h, 0x7F /*WM_GETICON*/, (IntPtr)kind, IntPtr.Zero, 2 /*ABORTIFHUNG*/, 40, out hi) != IntPtr.Zero && hi != IntPtr.Zero)
-                return Icon.FromHandle(hi).ToBitmap();
-        hi = N.GetClassLongPtr(h, -14 /*GCLP_HICON*/);
-        if (hi != IntPtr.Zero) return Icon.FromHandle(hi).ToBitmap();
+            if (N.SendMessageTimeout(h, 0x7F /*WM_GETICON*/, (IntPtr)kind, IntPtr.Zero, 2 /*ABORTIFHUNG*/, 40, out hi) != IntPtr.Zero && (b = ToBitmap(hi)) != null)
+                return b;
+        if ((b = ToBitmap(N.GetClassLongPtr(h, -14 /*GCLP_HICON*/))) != null) return b;
         try
         {
             uint pid; N.GetWindowThreadProcessId(h, out pid);
@@ -308,21 +372,51 @@ static class WinList
         catch { return null; }
     }
 
+    // null si l'icône est absente ou invalide (appli qui l'a déjà détruite). L'icône reste à son appli : Dispose ne la détruit pas.
+    static Bitmap ToBitmap(IntPtr hi)
+    {
+        if (hi == IntPtr.Zero) return null;
+        try { using (var ic = Icon.FromHandle(hi)) return ic.ToBitmap(); } catch (Exception) { return null; }
+    }
+
+    // Figée : déclarée telle par Windows (après 5 s) ou muette depuis 100 ms.
+    static bool Frozen(IntPtr h)
+    {
+        IntPtr r;
+        return N.IsHungAppWindow(h) || N.SendMessageTimeout(h, 0 /*WM_NULL*/, IntPtr.Zero, IntPtr.Zero, 2 /*ABORTIFHUNG*/, 100, out r) == IntPtr.Zero;
+    }
+
+    // Fenêtre principale active : si une boîte de dialogue a le focus, c'est sa propriétaire qui figure dans la liste.
+    // (GetAncestor(GA_ROOTOWNER) ne suffit pas : il ignore la propriétaire des dialogues qui ne sont pas des WS_POPUP.)
+    public static IntPtr Foreground()
+    {
+        IntPtr h = N.GetForegroundWindow(), owner;
+        while ((owner = N.GetWindow(h, 4 /*GW_OWNER*/)) != IntPtr.Zero) h = owner;
+        return h;
+    }
+
     // Windows refuse SetForegroundWindow à un processus en arrière-plan : on s'accroche au fil de la fenêtre active
     // le temps de l'appel, puis, en dernier recours, SwitchToThisWindow (ce qu'utilise Alt+Tab). Aucune touche simulée.
+    // Une appli figée ne doit pas nous figer : rien d'attaché à elle, et aucun appel qui attend sa réponse.
     public static void Activate(IntPtr h)
     {
-        if (N.IsIconic(h)) N.ShowWindow(h, 9 /*SW_RESTORE*/);
-        IntPtr fg = N.GetForegroundWindow();
+        IntPtr fg = N.GetForegroundWindow(), main = Foreground();
+        if (main != IntPtr.Zero && main != h) left = main;
+        if (N.IsIconic(h)) N.ShowWindowAsync(h, 9 /*SW_RESTORE*/);
         uint dummy, fgThread = N.GetWindowThreadProcessId(fg, out dummy), me = N.GetCurrentThreadId();
-        bool attached = fgThread != 0 && fgThread != me && N.AttachThreadInput(me, fgThread, true);
-        N.BringWindowToTop(h);
+        bool attached = fgThread != 0 && fgThread != me && !Frozen(fg) && N.AttachThreadInput(me, fgThread, true);
+        if (!Frozen(h)) N.BringWindowToTop(h);
         N.SetForegroundWindow(h);
         if (attached) N.AttachThreadInput(me, fgThread, false);
         if (N.GetForegroundWindow() != h)
         {
             N.SwitchToThisWindow(h, true);
         }
+    }
+
+    public static bool SelfTest()
+    {
+        using (var b = ToBitmap(SystemIcons.Application.Handle)) return b != null && ToBitmap((IntPtr)0x1234) == null && ToBitmap(IntPtr.Zero) == null;
     }
 }
 
@@ -375,14 +469,18 @@ class Switcher : Form
 
     PadState last; bool psDown, consumed;                 // consumed : PS déjà utilisé (sélecteur validé/annulé)
     int lastDir = -1; DateTime nextRepeat;
-    // Dernier signe de vie d'une manette (menu « Manette détectée ») ; écrit aussi par le fil XInput.
+    // Dernier signe de vie d'une manette (menu « Manette détectée ») ; écrit par les fils de lecture.
     long lastReport;
-    public DateTime LastReport { get { return new DateTime(Interlocked.Read(ref lastReport)); } }
-    void Seen() { Interlocked.Exchange(ref lastReport, DateTime.Now.Ticks); }
-    readonly Dictionary<IntPtr, int> kinds = new Dictionary<IntPtr, int>();         // handle Raw Input -> type de manette
-    readonly Dictionary<IntPtr, PadState> sources = new Dictionary<IntPtr, PadState>(); // dernier état de chaque manette
+    public DateTime LastReportUtc { get { return new DateTime(Interlocked.Read(ref lastReport)); } }
+    void Seen() { Interlocked.Exchange(ref lastReport, DateTime.UtcNow.Ticks); Reports++; }
+    // Clés en long : un Dictionary<IntPtr, …> alloue à chaque recherche sous .NET Framework.
+    readonly Dictionary<long, int> kinds = new Dictionary<long, int>();             // handle Raw Input -> type de manette
+    readonly Dictionary<long, PadState> sources = new Dictionary<long, PadState>(); // dernier état de chaque manette
+    readonly Dictionary<long, PadState> states = new Dictionary<long, PadState>();  // idem, vu du fil Raw Input (comme kinds)
     bool xbox;                                             // dernière manette utilisée : Xbox (pied en A / B)
-    byte[] buf = new byte[1024];
+    // Tampon des rapports, épinglé une fois pour toutes : une manette en envoie jusqu'à 1000 par seconde.
+    readonly byte[] buf = new byte[1024]; readonly IntPtr bufPtr;
+    static readonly int Hdr = Marshal.SizeOf(typeof(N.RAWINPUTHEADER));
 
     static Switcher()
     {
@@ -409,11 +507,12 @@ class Switcher : Form
         BackColor = Bg; DoubleBuffered = true; Text = "PadSwitch";
         Scale(1f);
         hold.Tick += (s, e) => { hold.Stop(); if (psDown && !consumed) Open(); };
+        bufPtr = GCHandle.Alloc(buf, GCHandleType.Pinned).AddrOfPinnedObject();
         CreateHandle();
-        new Thread(PaceLoop) { IsBackground = true }.Start();
-        new Thread(XInputLoop) { IsBackground = true }.Start();
-        var rid = new N.RAWINPUTDEVICE { usUsagePage = 1, usUsage = 5, dwFlags = 0x100 /*INPUTSINK*/ | 0x2000 /*DEVNOTIFY*/, hwndTarget = Handle };
-        N.RegisterRawInputDevices(new[] { rid }, 1, (uint)Marshal.SizeOf(rid));
+        // petite pile : .NET Framework réserve en mémoire la pile entière de chaque fil (1 Mo par défaut)
+        new Thread(PaceLoop, 256 * 1024) { IsBackground = true }.Start();
+        new Thread(XInputLoop, 256 * 1024) { IsBackground = true }.Start();
+        new Thread(RawInputLoop, 256 * 1024) { IsBackground = true }.Start();
     }
 
     protected override bool ShowWithoutActivation { get { return true; } }
@@ -430,90 +529,121 @@ class Switcher : Form
     }
 
     // ---- entrée manette
-    protected override void WndProc(ref Message m)
+    // Manettes Sony : un fil à part, avec une boucle de messages Win32 nue. Une manette envoie 250 à 1000 rapports par
+    // seconde, et la boucle de WinForms coûte à elle seule autant que tout le reste ; l'interface n'est réveillée que si l'état change.
+    class RawWindow : NativeWindow
     {
-        if (m.Msg == 0x00FF /*WM_INPUT*/) OnRawInput(m.LParam);
-        else if (m.Msg == 0x00FE /*WM_INPUT_DEVICE_CHANGE*/ && (int)m.WParam == 2 /*REMOVAL*/) Drop(m.LParam);
-        base.WndProc(ref m);
+        public Action<long> Removed;
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x00FE /*WM_INPUT_DEVICE_CHANGE*/ && (int)m.WParam == 2 /*REMOVAL*/) Removed(m.LParam.ToInt64());
+            base.WndProc(ref m);
+        }
+    }
+    RawWindow raw;
+    void RawInputLoop()
+    {
+        raw = new RawWindow { Removed = dev => { kinds.Remove(dev); states.Remove(dev); Post(() => Drop(dev)); } };
+        raw.CreateHandle(new CreateParams { Parent = (IntPtr)(-3) /*HWND_MESSAGE*/ });
+        var rid = new N.RAWINPUTDEVICE { usUsagePage = 1, usUsage = 5, dwFlags = 0x100 /*INPUTSINK*/ | 0x2000 /*DEVNOTIFY*/, hwndTarget = raw.Handle };
+        N.RegisterRawInputDevices(new[] { rid }, 1, (uint)Marshal.SizeOf(rid));
+        N.MSG m;
+        while (N.GetMessage(out m, IntPtr.Zero, 0, 0) > 0)
+        {
+            if (m.message == 0x00FF /*WM_INPUT*/) OnRawInput(m.lParam);
+            if (m.message != 0x00FF || m.wParam != (IntPtr)1 /*RIM_INPUTSINK*/) N.DispatchMessage(ref m);   // reçu en arrière-plan : rien à libérer
+        }
     }
 
+    // La plupart des rapports ne changent rien d'utile (gyroscope, gâchettes) : on ne transmet que les changements
+    // et, sélecteur affiché, le stick tenu, qui fait défiler la sélection.
+    volatile bool shown;
+    bool Useful(PadState s, PadState prev) { return !s.Same(prev) || (s.Dir >= 0 && shown); }
+
+    // Appelée à chaque rapport : aucune allocation ici.
     void OnRawInput(IntPtr lp)
     {
-        int hdr = Marshal.SizeOf(typeof(N.RAWINPUTHEADER)); uint size = 0;
-        N.GetRawInputData(lp, 0x10000003 /*RID_INPUT*/, IntPtr.Zero, ref size, (uint)hdr);
-        if (size == 0 || size > buf.Length) return;
-        var gh = GCHandle.Alloc(buf, GCHandleType.Pinned);
-        try
+        uint size = (uint)buf.Length, got = N.GetRawInputData(lp, 0x10000003 /*RID_INPUT*/, bufPtr, ref size, (uint)Hdr);
+        if (got > buf.Length || got < Hdr + 8 || BitConverter.ToInt32(buf, 0) != 2 /*HID*/) return;   // erreur = 0xFFFFFFFF
+        long dev = Marshal.ReadIntPtr(bufPtr, 8).ToInt64();
+        int kind = KindOf(dev);
+        if (kind == 0) return;
+        int each = BitConverter.ToInt32(buf, Hdr), count = BitConverter.ToInt32(buf, Hdr + 4);
+        for (int i = 0, o = Hdr + 8; i < count && o + each <= got; i++, o += each)
         {
-            IntPtr p = gh.AddrOfPinnedObject();
-            if (N.GetRawInputData(lp, 0x10000003, p, ref size, (uint)hdr) != size) return;
-            var h = (N.RAWINPUTHEADER)Marshal.PtrToStructure(p, typeof(N.RAWINPUTHEADER));
-            int kind = h.dwType == 2 /*HID*/ ? KindOf(h.hDevice) : 0;
-            if (kind == 0) return;
-            int each = BitConverter.ToInt32(buf, hdr), count = BitConverter.ToInt32(buf, hdr + 4);
-            var report = new byte[each];
-            for (int i = 0; i < count; i++)
-            {
-                Buffer.BlockCopy(buf, hdr + 8 + i * each, report, 0, each);
-                PadState s; if (Pad.Parse(report, each, kind, out s)) Feed(h.hDevice, s, false);
-            }
+            PadState s, prev;
+            if (!Pad.Parse(buf, o, each, kind, out s)) continue;
+            Seen();
+            if (!states.TryGetValue(dev, out prev) || Useful(s, prev)) { states[dev] = s; PostFeed(dev, s, false); }
         }
-        finally { gh.Free(); }
     }
 
     // Identifiants lus dans RID_DEVICE_INFO (le nom du périphérique ne les porte pas sous la même forme en Bluetooth).
     // Chaque (re)branchement donne un nouveau handle : la manette est reprise sans rien faire de plus.
-    int KindOf(IntPtr dev)
+    int KindOf(long dev)
     {
         int k;
         if (kinds.TryGetValue(dev, out k)) return k;
         var info = new byte[32]; BitConverter.GetBytes(32).CopyTo(info, 0); uint n = 32;
-        k = N.GetRawInputDeviceInfo(dev, 0x2000000B /*DEVICEINFO*/, info, ref n) > 0 && BitConverter.ToInt32(info, 4) == 2
+        k = N.GetRawInputDeviceInfo((IntPtr)dev, 0x2000000B /*DEVICEINFO*/, info, ref n) > 0 && BitConverter.ToInt32(info, 4) == 2
             ? Pad.KindOf(BitConverter.ToInt32(info, 8), BitConverter.ToInt32(info, 12)) : 0;
         kinds[dev] = k;
         return k;
     }
 
     // Manettes Xbox : XInput interrogé ~60 fois/s (les emplacements vides seulement toutes les 2 s, l'appel est lent).
+    // Sans aucune manette Xbox, le fil dort 2 s d'affilée.
     void XInputLoop()
     {
-        var packet = new uint[4]; var on = new bool[4]; var probe = new DateTime[4];
+        var packet = new uint[4]; var on = new bool[4]; var probe = new DateTime[4]; var prev = new PadState[4];
         while (true)
         {
+            bool any = false;
             for (int i = 0; i < 4; i++)
             {
-                if (!on[i] && DateTime.Now < probe[i]) continue;
+                if (!on[i] && DateTime.UtcNow < probe[i]) continue;
                 N.XINPUT_STATE st; bool ok;
                 try { ok = N.XInputGetStateEx(i, out st) == 0; }
                 catch (Exception) { return; }   // XInput absent : manettes Sony seulement
-                var key = (IntPtr)(-1 - i);
+                long key = -1 - i;
                 if (!ok)
                 {
                     if (on[i]) { on[i] = false; Post(() => Drop(key)); }
-                    probe[i] = DateTime.Now.AddSeconds(2);
+                    probe[i] = DateTime.UtcNow.AddMilliseconds(1900);   // un peu moins que le sommeil, pour ne pas sauter un tour
                     continue;
                 }
                 Seen();   // XInput ne signale que les changements : une manette posée reste « détectée »
                 if (!on[i] || st.dwPacketNumber != packet[i])
                 {
                     var s = Pad.FromXInput(st.wButtons, st.sThumbLX, st.sThumbLY);
-                    Post(() => Feed(key, s, true));
+                    if (!on[i] || Useful(s, prev[i])) PostFeed(key, s, true);
+                    prev[i] = s;
                 }
-                on[i] = true; packet[i] = st.dwPacketNumber;
+                any = on[i] = true; packet[i] = st.dwPacketNumber;
             }
-            Thread.Sleep(8);
+            Thread.Sleep(any ? 8 : 2000);
         }
     }
+    void PostFeed(long key, PadState s, bool isXbox) { Post(() => Feed(key, s, isXbox)); }   // à part : pas de fermeture allouée à chaque rapport
     void Post(MethodInvoker a) { try { BeginInvoke(a); } catch (InvalidOperationException) { } }
 
     // Plusieurs manettes (ou la même vue deux fois via DS4Windows / Steam) : leurs états sont fusionnés.
-    void Feed(IntPtr key, PadState s, bool isXbox)
+    void Feed(long key, PadState s, bool isXbox)
     {
-        Seen();
         if (s.Ps || s.Cross || s.Circle || s.Dir >= 0) xbox = isXbox;
         sources[key] = s; Merge();
     }
-    void Drop(IntPtr key) { if (sources.Remove(key)) Merge(); }
+    void Drop(long key)
+    {
+        PadState s;
+        if (!sources.TryGetValue(key, out s)) return;
+        sources.Remove(key);
+        // Débranchée ou éteinte avec PS enfoncé : ce n'est pas un relâchement, on annule (sauf si une autre manette le tient).
+        bool held = false;
+        foreach (var o in sources.Values) held |= o.Ps;
+        if (s.Ps && !held) { consumed = true; BeginClose(); }
+        Merge();
+    }
     void Merge()
     {
         var m = new PadState { Dir = -1 };
@@ -526,7 +656,6 @@ class Switcher : Form
 #pragma warning restore 649
     void OnPad(PadState s)
     {
-        Reports++;
         if (Listen)
         {
             if (s.Ps != last.Ps || s.Cross != last.Cross || s.Circle != last.Circle || s.Dir != last.Dir)
@@ -558,7 +687,7 @@ class Switcher : Form
         if (i < l.Count) WinList.Activate(l[i].H);
     }
     // Comme Alt+Tab : on part de la fenêtre d'avant si la fenêtre active est en tête de liste (sinon, bureau : la première).
-    static int DefaultIndex(List<Win> l) { return l.Count > 1 && l[0].H == N.GetForegroundWindow() ? 1 : 0; }
+    static int DefaultIndex(List<Win> l) { return l.Count > 1 && l[0].H == WinList.Foreground() ? 1 : 0; }
 
     // ---- sélecteur
     bool IsOpen { get { return Visible && closeAt < 0; } }
@@ -566,7 +695,6 @@ class Switcher : Form
     public void Open()
     {
         if (Visible) FinishClose();
-        foreach (var w in wins) if (w.Icon != null) w.Icon.Dispose();   // icônes de l'ouverture précédente
         wins = WinList.List(Handle);
 #if DEV
         if (DevKeep != null) wins.RemoveAll(w => !DevKeep(w));
@@ -583,7 +711,7 @@ class Switcher : Form
         hl = hlTo = CardRect(sel);
         SetAlpha(0);
         N.SetWindowPos(Handle, (IntPtr)(-1) /*TOPMOST*/, Left, Top, Width, Height, 0x0010 /*NOACTIVATE*/ | 0x0040 /*SHOWWINDOW*/);
-        Visible = true;
+        Visible = shown = true;
         foreach (var w in wins)
             if (!w.Minimized && N.DwmRegisterThumbnail(Handle, w.H, out w.Thumb) == 0) PlaceThumb(w, false);
         UpdateOpacity();
@@ -714,8 +842,26 @@ class Switcher : Form
     void FinishClose()
     {
         openAt = closeAt = moveAt = -1;
-        foreach (var w in wins) if (w.Thumb != IntPtr.Zero) { N.DwmUnregisterThumbnail(w.Thumb); w.Thumb = IntPtr.Zero; }
-        Visible = false;
+        Visible = shown = false;
+        foreach (var w in wins)
+        {
+            if (w.Thumb != IntPtr.Zero) N.DwmUnregisterThumbnail(w.Thumb);
+            if (w.Icon != null) w.Icon.Dispose();
+        }
+        wins = new List<Win>();
+    }
+
+    // Manette perdue avec PS enfoncé. Aucun message n'est traité ici et TapLast est coupé : rien ne s'affiche ni ne bascule.
+    public static bool SelfTest()
+    {
+        Settings.TapLast = false;
+        var s = new Switcher(); var ps = new PadState { Ps = true, Dir = -1 }; var none = new PadState { Dir = -1 };
+        s.Feed(1, ps, false); s.Feed(1, none, false);
+        bool ok = !s.psDown && !s.consumed;                 // relâché normalement : validé
+        s.Feed(1, ps, false); s.Feed(2, ps, false); s.Drop(1);
+        ok &= s.psDown && !s.consumed;                      // une autre manette tient encore PS : on continue
+        s.Drop(2);
+        return ok && !s.psDown && s.consumed && !s.hold.Enabled;   // plus aucune : annulé
     }
 
     // Ouvert depuis la zone de notification : la souris marche aussi (clic sur une carte = bascule, ailleurs = annule).
@@ -935,18 +1081,23 @@ class Tray
         var preview = new ToolStripMenuItem(L.T("Afficher le sélecteur", "Show the switcher"));
         var quit = new ToolStripMenuItem(L.T("Quitter", "Quit"));
         tap.Click += (s, e) => { Settings.TapLast = tap.Checked; Settings.Save(); };
-        start.Click += (s, e) => { try { Settings.SetStartup(start.Checked); } catch (Exception) { start.Checked = Settings.Startup; } };
+        start.Click += (s, e) => { try { Settings.SetStartup(start.Checked); } catch (Exception ex) { start.Checked = Settings.Startup; WarnStartup(ex.Message); } };
         preview.Click += (s, e) => sw.Open();
         quit.Click += (s, e) => { icon.Visible = false; Application.Exit(); };
         menu.Items.AddRange(new ToolStripItem[] { status, new ToolStripSeparator(), tap, holdMenu, hide, start, new ToolStripSeparator(), preview, quit });
         menu.Opening += (s, e) =>
         {
-            status.Text = (DateTime.Now - sw.LastReport).TotalSeconds < 2 ? L.T("Manette détectée", "Controller detected") : L.T("Aucune manette détectée", "No controller detected");
+            status.Text = (DateTime.UtcNow - sw.LastReportUtc).TotalSeconds < 2 ? L.T("Manette détectée", "Controller detected") : L.T("Aucune manette détectée", "No controller detected");
             tap.Checked = Settings.TapLast; start.Checked = Settings.Startup;
             foreach (ToolStripMenuItem it in holdMenu.DropDownItems) it.Checked = it.Text == Settings.HoldMs + " ms";
             FillHidden(hide, sw.Handle);
         };
         icon.ContextMenuStrip = menu;
+    }
+
+    public void WarnStartup(string error)
+    {
+        icon.ShowBalloonTip(10000, "PadSwitch", L.T("Démarrage avec Windows : ", "Start with Windows: ") + error, ToolTipIcon.Warning);
     }
 
     // Une case par programme ouvert (une fenêtre suffit pour le nommer), plus les programmes masqués qui ne tournent pas :
@@ -1010,7 +1161,9 @@ static class N
     [DllImport("user32")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32")] public static extern bool BringWindowToTop(IntPtr h);
-    [DllImport("user32")] public static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32")] public static extern bool ShowWindowAsync(IntPtr h, int cmd);
+    [DllImport("user32")] public static extern bool IsHungAppWindow(IntPtr h);
+    [DllImport("user32", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
     [DllImport("user32")] public static extern bool AttachThreadInput(uint a, uint b, bool attach);
     [DllImport("kernel32")] public static extern uint GetCurrentThreadId();
     [DllImport("kernel32")] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
@@ -1023,6 +1176,9 @@ static class N
     [DllImport("user32")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
 #endif
+    [StructLayout(LayoutKind.Sequential)] public struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam, lParam; public uint time; public int x, y; }
+    [DllImport("user32", CharSet = CharSet.Unicode)] public static extern int GetMessage(out MSG m, IntPtr h, uint min, uint max);
+    [DllImport("user32", CharSet = CharSet.Unicode)] public static extern IntPtr DispatchMessage(ref MSG m);
     [DllImport("user32")] public static extern bool RegisterRawInputDevices(RAWINPUTDEVICE[] d, uint n, uint size);
     [DllImport("user32")] public static extern uint GetRawInputData(IntPtr h, uint cmd, IntPtr data, ref uint size, uint header);
     [DllImport("user32", EntryPoint = "GetRawInputDeviceInfoW")] public static extern uint GetRawInputDeviceInfo(IntPtr h, uint cmd, byte[] data, ref uint size);

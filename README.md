@@ -18,7 +18,7 @@ Leaving a game to answer Discord or skip a track usually means putting the contr
 - **Tap** the PS / Xbox button to go back to the previous window, then tap again to return.
 - **Hold** it to open the switcher, choose a window with the left stick, and release to switch.
 
-It's a small native app. It runs in the system tray, can start with Windows, uses about 30 MB of RAM, and installs no drivers.
+It's a small native app. It runs in the system tray, can start with Windows, uses about 25 MB of RAM, and installs no drivers.
 
 ## Controls
 
@@ -52,7 +52,7 @@ The executable isn't code-signed yet, so Windows SmartScreen may warn the first 
 
 Requirements: Windows 10 (1903 or later) or Windows 11. .NET Framework 4.8 ships with both, so there's nothing else to install.
 
-To launch it automatically, tick **Start with Windows** in the tray menu. It creates a per-user logon task in Task Scheduler (no admin rights needed); unticking removes it. Nothing is set up behind your back.
+To launch it automatically, tick **Start with Windows** in the tray menu. It creates a per-user logon task in Task Scheduler (no admin rights needed); unticking removes it. If that exe is later moved or deleted, the next copy you launch takes its place. Nothing is set up behind your back.
 
 ## Settings
 
@@ -80,11 +80,11 @@ Settings live in `HKCU\Software\PadSwitch`. The interface follows your Windows l
 
 **Exclusive fullscreen.** The switcher draws above borderless and windowed games. Some games in true exclusive fullscreen can hide it. A tap still switches windows.
 
-**Overlays are skipped.** Always-on-top windows without a title bar (stat trackers, recording overlays, the Discord overlay…) are never offered as a target. If one still shows up, tick it in **Hidden windows** in the tray menu.
+**Overlays are skipped.** Always-on-top windows without a title bar (stat trackers, recording overlays, the Discord overlay…) are never offered as a target, except the window you just left with PadSwitch, so a fullscreen game that looks like one is still reachable. If one still shows up, tick it in **Hidden windows** in the tray menu.
 
 ## How it works
 
-- **Input**: Sony controllers are read with Windows Raw Input in background mode (`RIDEV_INPUTSINK`), straight from their HID reports. Xbox controllers are polled through XInput (`XInputGetStateEx`, the only call that exposes the Guide button).
+- **Input**: Sony controllers are read with Windows Raw Input in background mode (`RIDEV_INPUTSINK`), straight from their HID reports, on a separate thread that only wakes the interface when something useful changes. Xbox controllers are polled through XInput (`XInputGetStateEx`, the only call that exposes the Guide button); with none connected, PadSwitch only looks for one every 2 seconds.
 - **Window list**: the same rules as Alt+Tab, front to back, so recently used windows come first. Cloaked, tool, owned and click-through windows are left out.
 - **Previews**: live DWM thumbnails composited by Windows, so there's no screen capture and no CPU cost while the switcher is closed.
 - **Switching**: `SetForegroundWindow` with a brief input attach to the current foreground thread, falling back to `SwitchToThisWindow`, the call Alt+Tab itself relies on. No keystrokes are ever simulated.
@@ -101,7 +101,7 @@ No SDK needed. Windows already ships with the C# compiler for .NET Framework 4.8
 build.bat
 ```
 
-This produces `PadSwitch.exe` next to the sources. Everything is in [`PadSwitch.cs`](PadSwitch.cs) (about 1,000 lines).
+This produces `PadSwitch.exe` next to the sources. Everything is in [`PadSwitch.cs`](PadSwitch.cs) (about 1,200 lines).
 
 `build.bat dev` adds a few development flags. They're left out of the released exe so it never contains screen-capture code:
 
