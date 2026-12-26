@@ -45,7 +45,7 @@ Controllers are picked up automatically when plugged in, reconnected or power-cy
 
 ## Install
 
-1. Download `PadSwitch.exe` from the [Releases](../../releases) page.
+1. Download `PadSwitch.exe` from the [Releases](../../releases) page or from [itch.io](https://elcst.itch.io/padswitch).
 2. Run it. An icon appears in the notification area. That's it.
 
 The executable isn't code-signed yet, so Windows SmartScreen may warn the first time: click **More info → Run anyway**. If you'd rather not trust a binary, [build it yourself](#build-from-source) in one command.
